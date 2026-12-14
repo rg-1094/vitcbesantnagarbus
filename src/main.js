@@ -1,0 +1,37 @@
+import './ui/style.css';
+import {Tracker,parseApiTime} from './api/jtrack.js';
+import {number,validPosition,normalizeState} from './tracking/geo.js';
+import {HistoryStore,formatDuration} from './tracking/history.js';
+import {clearLegacySessionCredentials,historyKey} from './tracking/credentials.js';
+import {TRACKING_CONFIG} from './api/config.js';
+import {TrackingMap} from './map/trackingMap.js';
+import {$,setConnection,setState,setFollow,showAlert,renderHistory} from './ui/dashboard.js';
+let tracker=null,store=null,config=null,latestPosition=null,currentState=null,lastGpsTime=null,lastAcceptedGps=null,lastConfirmedPoll=0,expiresAt=null,apiError='',mapError='',storageError='',connected=false,expired=false,follow=true,connectEpoch=0;
+let map;
+try{map=new TrackingMap({error:msg=>{mapError=msg;updateAlert();}});if(import.meta.env.DEV)window.__waylineDebug={map};}catch{mapError='Map initialization failed. Your browser may not support WebGL.';updateAlert();}
+function updateAlert(){showAlert(apiError,mapError,storageError);}
+function followChange(on){follow=on;setFollow(on);map?.setFollow(on);}
+$('recenter').addEventListener('click',()=>followChange(!follow));$('zoom-in').addEventListener('click',()=>map?.zoomIn());$('zoom-out').addEventListener('click',()=>map?.zoomOut());
+$('settings').addEventListener('click',()=>connect(TRACKING_CONFIG));$('connect-cta').addEventListener('click',()=>connect(TRACKING_CONFIG));
+$('disconnect').addEventListener('click',()=>{connectEpoch++;tracker?.stop();store?.gap();clearLegacySessionCredentials();tracker=null;store=null;config=null;latestPosition=null;currentState=null;lastGpsTime=null;lastAcceptedGps=null;lastConfirmedPoll=0;expiresAt=null;apiError='';storageError='';connected=false;expired=false;map?.clear();$('vehicle-number').textContent='No vehicle connected';$('speed').innerHTML='— <small>km/h</small>';$('gps-time').textContent='—';$('coordinates').textContent='—';$('expires').textContent='—';setState(null);setConnection('disconnected');renderHistory([],()=>{});$('map-message').hidden=false;$('map-message-title').textContent='Tracking paused';$('map-message-text').textContent='Reconnect to resume live tracking.';updateAlert();});
+function chooseRecord(record){if(follow)followChange(false);map?.showHistory(record);}
+function refreshHistory(){if(!store)return;renderHistory(store.records,chooseRecord);for(const r of store.records)map?.addHistory(r);}
+async function connect(c){const epoch=++connectEpoch;tracker?.stop();store?.gap();map?.clear();latestPosition=null;currentState=null;lastGpsTime=null;lastAcceptedGps=null;lastConfirmedPoll=0;expiresAt=null;connected=false;expired=false;apiError='';config=c;setConnection('connecting');setState(null);$('map-message').hidden=false;$('map-message-title').textContent='Connecting to your bus';$('map-message-text').textContent='Fetching the latest live tracking information.';updateAlert();const key=await historyKey(c);if(epoch!==connectEpoch)return;store=new HistoryStore(key,{onError:m=>{storageError=m;updateAlert();}});refreshHistory();tracker=new Tracker(c,{snapshot:s=>onSnapshot(s,epoch),error:m=>onError(m,epoch),expired:()=>onExpired(epoch)});tracker.start();}
+function onExpired(epoch){if(epoch!==connectEpoch)return;expired=true;connected=false;store?.gap();setConnection('expired');apiError='Tracking access expired. Polling has stopped.';$('expires').textContent='Expired';$('map-message').hidden=!!latestPosition;if(!latestPosition){$('map-message-title').textContent='Tracking expired';$('map-message-text').textContent='The tracking link has expired.';}updateAlert();}
+function onError(message,epoch){if(epoch!==connectEpoch)return;connected=false;store?.gap();apiError=message;setConnection('error');if(!latestPosition){$('map-message-title').textContent='Unable to connect';$('map-message-text').textContent='Check your connection and try reconnecting.';}updateAlert();updateClock();}
+function onSnapshot({tracking,vehicle,expiresAt:end},epoch){if(epoch!==connectEpoch||expired)return;expiresAt=end;apiError='';connected=true;const now=Date.now();const lat=number(vehicle.lat_message),lng=number(vehicle.lon_message);const gpsTime=parseApiTime(vehicle.last_received_datetime);const older=gpsTime!==null&&lastAcceptedGps!==null&&gpsTime<lastAcceptedGps;const valid=validPosition(lat,lng)&&!older;if(!older)lastGpsTime=gpsTime;const age=gpsTime===null?Infinity:now-gpsTime;const fresh=!older&&gpsTime!==null&&age<=120000&&age>=-300000;const state=normalizeState(vehicle.STATUS);
+ $('vehicle-number').textContent=vehicle.vehicle_number||tracking.vehicle_number||'Registration unavailable';const speed=number(vehicle.speed);$('speed').innerHTML=(Number.isFinite(speed)&&speed>=0?String(speed):'—')+' <small>km/h</small>';if(!older)$('gps-time').textContent=vehicle.last_received_datetime||'Unavailable';$('expires').textContent=end?new Date(end).toLocaleString():'Unavailable';
+ if(valid){if(gpsTime!==null)lastAcceptedGps=gpsTime;latestPosition={lat,lng};$('coordinates').textContent=`${lat.toFixed(5)}, ${lng.toFixed(5)}`;map?.setPosition(latestPosition,state);$('map-message').hidden=true;}
+ else if(!latestPosition){$('map-message').hidden=false;apiError='No valid vehicle position received.';}else apiError=older?'Out-of-order GPS update ignored; showing the last known position.':'Invalid position received; showing the last known location.';
+ // A request failure, unrecognised status or stale non-offline fix is not a confirmed state transition.
+ const confirmed=!!state&&((fresh&&valid)||state==='Offline');
+ if(confirmed){const loc=state==='Offline'?(valid?{lat,lng}:latestPosition):valid?{lat,lng}:null;const record=store?.observe(state,loc,now);currentState=state;lastConfirmedPoll=now;setState(state);map?.setStatus(state);if(record){map?.addHistory(record);refreshHistory();}}
+ else {store?.gap();currentState=null;setState(null);map?.setStatus(null);if(!state)apiError=[apiError,'Vehicle state is not recognised; no transition inferred.'].filter(Boolean).join(' ');}
+ if(state==='Offline'&&confirmed)setConnection('offline');else if(!fresh||!valid||!state)setConnection('stale');else setConnection('live');updateAlert();updateClock();}
+function updateClock(){const now=Date.now();if(!expired&&expiresAt&&now>=expiresAt){tracker?.stop();onExpired(connectEpoch);}let active=store?.active;const recentlyConfirmed=connected&&now-lastConfirmedPoll<=15000;
+ if(active?.state==='Idle'&&currentState==='Idle'&&recentlyConfirmed&&!expired){map?.setWatch(`${active.uncertain?'~ ':''}${formatDuration(now-active.start)}`);if(map?.watch)map.watch.title=active.uncertain?'Observed span includes a gap; actual duration is unknown.':'Time since idle was first observed; transition time may be earlier.';}
+ else if(active?.state==='Idle'&&currentState==='Idle'&&!expired){map?.setWatch(`Paused · ${formatDuration(active.lastConfirmed-active.start)}`);if(map?.watch)map.watch.title='Connection is not confirmed; the stopwatch is paused.';}
+ else map?.setWatch(null);
+ if(connected&&lastGpsTime&&now-lastGpsTime>120000&&currentState!=='Offline'&&!expired){setConnection('stale');store?.gap();currentState=null;setState(null);map?.setStatus(null);}
+ if(connected&&lastConfirmedPoll&&now-lastConfirmedPoll>15000&&!expired){connected=false;store?.gap();setConnection('stale');apiError='Updates are delayed; state timing is uncertain.';updateAlert();}}
+setFollow(true);setConnection('connecting');setState(null);clearLegacySessionCredentials();connect(TRACKING_CONFIG);setInterval(updateClock,1000);
